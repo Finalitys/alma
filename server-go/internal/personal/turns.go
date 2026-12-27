@@ -1422,6 +1422,9 @@ func (a *Agent) SideReplyTo(ctx context.Context, text, context_ string) (SideRep
 		return SideReply{}, false
 	}
 	system, prompt := SideReplyPrompt(text, context_)
+	if a.host.CompanionOff(ctx) {
+		system = SideReplyPlainVoice + "\n\n" + WithoutPersonalVoice(system)
+	}
 	main := a.MainThreadID(ctx)
 	ctx = llmsession.With(ctx, main)
 	mainModel := ""

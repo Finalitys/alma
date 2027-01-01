@@ -1,7 +1,7 @@
 import { tool, zodSchema } from 'ai';
 import { z } from 'zod';
 import { startBackgroundCommand, runForegroundCommand, type StreamCallback } from './shellManager';
-import { clipOutputForModel } from './outputBudget';
+import { clipOutputForModel, keepFullOutput } from './outputBudget';
 import { getWorkspaceRoot, getWorkspaceHostId, coercedBoolean } from './utils';
 import { bashCallEnv } from './bashCallEnv';
 import { bashInput, BASH_MIN_TIMEOUT_MESSAGE, BASH_MIN_TIMEOUT_MS } from './bashInput';
@@ -383,7 +383,8 @@ export const bashTool = tagNativeTool(
                     if (context.source) try {
                         const { channelMappingService } = await import('../channels/channel-mapping');
                         const mapping = channelMappingService.getMappingByThreadId(context.threadId);
-                        if (mapping?.chatId) envExtra.ALMA_CHAT_ID = mapping.chatId;
+                        // A plugin's chat by its whole address, as `alma send` takes it (#512).
+                        if (mapping?.chatId) envExtra.ALMA_CHAT_ID = mapping.platform.startsWith('plugin:') ? `${mapping.platform}/${mapping.chatId}` : mapping.chatId;
                     } catch {
                         /* ignore mapping lookup errors */
                     }
@@ -465,17 +466,20 @@ export const bashTool = tagNativeTool(
                 const stdout = clipOutputForModel(result.stdout);
                 const stderr = clipOutputForModel(result.stderr);
 
-                return {
-                    stdout: stdout.text,
-                    stderr: stderr.text,
-                    stdoutComplete: stdout.elided === 0,
-                    stderrComplete: stderr.elided === 0,
-                    exitCode: result.exitCode,
-                    durationMs: result.durationMs,
-                    timedOut: result.timedOut,
-                    cwd,
-                    background: false,
-                };
+                return keepFullOutput(
+                    {
+                        stdout: stdout.text,
+                        stderr: stderr.text,
+                        stdoutComplete: stdout.elided === 0,
+                        stderrComplete: stderr.elided === 0,
+                        exitCode: result.exitCode,
+                        durationMs: result.durationMs,
+                        timedOut: result.timedOut,
+                        cwd,
+                        background: false as const,
+                    },
+                    result
+                );
             } finally {
                 // Ensure timeout is cleared on any exit path
                 if (throttleTimeout) {

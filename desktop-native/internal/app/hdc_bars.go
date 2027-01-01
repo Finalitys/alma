@@ -6,6 +6,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
@@ -304,10 +305,12 @@ func (a *App) hdcWorkingBar(c *ui.Context, p *theme.Palette, ps *hdcPaneSt, acti
 			if a.hds.reg != nil {
 				a.hds.reg.Activity(sel.HostID).Stopped(sel.Pane.ID)
 			}
+			stopSquad := a.lgStopWithLead(sel)
 			go func() {
 				ctx, cancel := context.WithTimeout(a.ctxOrBg(), 10*time.Second)
 				defer cancel()
 				err := sel.Backend.StopTurn(ctx, sel.Pane.ID)
+				stopSquad(err == nil)
 				if err != nil {
 					a.update(func() {
 						ps.stoppingAt = time.Time{}
@@ -639,7 +642,7 @@ func (a *App) hdcPromptChoose(ps *hdcPaneSt, index int, seen *herdr.PendingPromp
 		a.hdcPromptCycle(ps, index, seen, "right")
 	case seen.IsFreeText(index):
 		pr.draft = option.Label
-		if strings.HasPrefix(option.Label, "Type something") {
+		if option.NoWordsYet() {
 			pr.draft = ""
 		}
 		pr.editing, pr.editFocus = option.Number, false
@@ -764,7 +767,35 @@ func (a *App) hdcPromptChoose(ps *hdcPaneSt, index int, seen *herdr.PendingPromp
 	}
 }
 
-// hdcPromptType is type: the user's own words on the "Type something" row.
+// errWriteInShut: agy's write-in field didn't open, so nothing was typed.
+var errWriteInShut = errors.New("the write-in field did not open")
+
+// hdcPromptOpenWriteIn opens agy's write-in field and waits until the screen
+// shows it: with the field shut, letters are dropped and a digit among them
+// would pick a choice.
+func hdcPromptOpenWriteIn(ctx context.Context, sel *hdcSel, index int, p *herdr.PendingPrompt) error {
+	o := p.Options[index]
+	if o.WriteInOpen() {
+		return nil
+	}
+	if err := hdcPromptPress(ctx, sel, o.Number, p.RowOfOption(index), p); err != nil {
+		return err
+	}
+	for i := 0; i < 12; i++ {
+		hdcSleep(ctx, 150*time.Millisecond)
+		text, err := hdcPromptRead(ctx, sel)
+		if err != nil {
+			return err
+		}
+		if herdr.WriteInOpenOn(text) {
+			return nil
+		}
+	}
+	return errWriteInShut
+}
+
+// hdcPromptType is type: the user's own words on the "Type something" row,
+// or in the field agy's "Write-in..." opens.
 func (a *App) hdcPromptType(ps *hdcPaneSt, text string, index int, seen *herdr.PendingPrompt) {
 	pr := &ps.prompt
 	words := strings.TrimSpace(text)
@@ -782,11 +813,12 @@ func (a *App) hdcPromptType(ps *hdcPaneSt, text string, index int, seen *herdr.P
 		}
 		index := herdr.PromptIndex(index, seen, now)
 		var err error
-		if steps, ok := now.StepsTo(now.RowOfOption(index)); ok {
-			old := now.Options[index].Label
+		if now.Options[index].IsWriteIn() {
+			err = hdcPromptOpenWriteIn(ctx, sel, index, now)
+		} else if steps, ok := now.StepsTo(now.RowOfOption(index)); ok {
 			erase := 0
-			if !strings.HasPrefix(old, "Type something") {
-				erase = len([]rune(old))
+			if o := now.Options[index]; !o.NoWordsYet() {
+				erase = len([]rune(o.Label))
 			}
 			keys := herdr.MoveKeys(steps)
 			for i := 0; i < erase; i++ {
@@ -812,12 +844,20 @@ func (a *App) hdcPromptType(ps *hdcPaneSt, text string, index int, seen *herdr.P
 			err = sel.Backend.SendKeys(ctx, sel.Pane.ID, "enter")
 		}
 		if err != nil {
+			shut := errors.Is(err, errWriteInShut)
 			a.update(func() {
 				if ps.prompt.gen == gen {
 					ps.prompt.chosen = ""
 				}
-				a.showToast(i18n.T("herdr.prompt.notReached", "The computer didn't answer. Nothing was sent."))
+				if shut {
+					a.showToast(i18n.T("herdr.prompt.writeInShut", "The write-in field didn't open. Your words were not sent."))
+				} else {
+					a.showToast(i18n.T("herdr.prompt.notReached", "The computer didn't answer. Nothing was sent."))
+				}
 			})
+			if shut {
+				a.hdcPromptReread(ctx, ps, gen)
+			}
 			return
 		}
 		hdcSleep(ctx, 300*time.Millisecond)
@@ -1048,7 +1088,7 @@ func (a *App) hdcPromptOption(c *ui.Context, p *theme.Palette, ps *hdcPaneSt, pr
 		}
 		if editing {
 			ph := o.Label
-			if strings.HasPrefix(o.Label, "Type something") {
+			if o.NoWordsYet() {
 				ph = i18n.T("herdr.prompt.typeSomething", "Type something")
 			}
 			in := ui.TextInputBase(c.Key("edit"), &pr.draft).AutoFocus().Grow(1).MinWidth(0).FontSize(13.5).
@@ -1182,23 +1222,19 @@ func hdcPromptContext(c *ui.Context, p *theme.Palette, pr *hdcPromptSt, ctx *her
 			wrap := ui.Box(c.Key("cmd")).FillWidth()
 			hover := wrap.Hovered()
 			wrap.Children(func() {
-				text := func(k string) ui.Element {
-					t := ui.Text(c.Key(k), shown).Font(theme.FontMono).FontSize(12.5).LineHeight(1.5).
-						TextColor(p.Foreground.Alpha(.8)).TextAlign(ui.Start).FillWidth()
-					if fold && !open {
-						t.MaxLines(hdcCmdFold).Ellipsis("…")
+				foldPart(c, "cmd-fold", open, hdcCmdFold*12.5*1.5, func(whole, _ bool) {
+					box := ui.Box(c.Key("cmd-box"))
+					if whole {
+						box = ui.Scroll(c.Key("cmd-scroll")).MaxHeight(maxH)
 					}
-					return t
-				}
-				if open {
-					ui.Scroll(c.Key("cmd-scroll")).FillWidth().MaxHeight(maxH).Padding(0, 22.75, 0, 0).Children(func() {
-						text("t").Selectable()
+					box.FillWidth().Padding(0, 22.75, 0, 0).Children(func() {
+						t := ui.Text(c.Key("t"), shown).Font(theme.FontMono).FontSize(12.5).LineHeight(1.5).
+							TextColor(p.Foreground.Alpha(.8)).TextAlign(ui.Start).FillWidth().Selectable()
+						if fold && !whole {
+							t.MaxLines(hdcCmdFold).Ellipsis("…")
+						}
 					})
-				} else {
-					ui.Box(c.Key("cmd-box")).FillWidth().Padding(0, 22.75, 0, 0).Children(func() {
-						text("t").Selectable()
-					})
-				}
+				})
 				cp := ghostIcon{w: 19.5, radius: radiusMd, icon: 9.75, fg: p.Foreground, hoverFg: p.Foreground}.
 					build(c.Key("copy"), p, hdciCopy, i18n.T("common.copy", "Copy"))
 				cp.Absolute().Top(-1.625).Right(0).Opacity(fadeValue(cp, dimKey{}, boolf(hover), hoverDuration))
@@ -1208,10 +1244,8 @@ func hdcPromptContext(c *ui.Context, p *theme.Palette, pr *hdcPromptSt, ctx *her
 			})
 			if fold {
 				label := i18n.T("herdr.prompt.showLess", "Show less")
-				icon := cviiChevronUp
 				if !open {
 					label = strings.ReplaceAll(i18n.T("herdr.prompt.showAll", "Show all {{count}} lines"), "{{count}}", itoa(strings.Count(shown, "\n")+1))
-					icon = hdciChevronDown
 				}
 				b := ui.ButtonBase(c.Key("fold")).AlignSelf(ui.Start).AlignItems(ui.Center).Gap(3.25).Radius(radiusMd).Padding(1.625, 0).Label(label)
 				fg := p.MutedForeground
@@ -1220,7 +1254,7 @@ func hdcPromptContext(c *ui.Context, p *theme.Palette, pr *hdcPromptSt, ctx *her
 				}
 				b.Children(func() {
 					ui.Text(c, label).FontSize(12).LineHeight(1.4).TextColor(fg).Transition(colorFade(hoverDuration))
-					ui.Icon(c, icon).Size(9.75, 9.75).TextColor(fg).Shrink(0)
+					foldTurn(c, ui.Icon(c, hdciChevronDown).Size(9.75, 9.75).TextColor(fg).Shrink(0), open, 0, 180)
 				})
 				if b.Clicked() {
 					if open {

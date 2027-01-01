@@ -396,19 +396,10 @@ func (a *App) pruneThreadCaches(id string, ts *threadState) {
 					}
 				}
 			}
-			if len(s.collapse) > 0 {
-				for k := range s.collapse {
-					for mid := range msgIDs {
-						if strings.HasPrefix(k, mid) {
-							delete(s.collapse, k)
-							break
-						}
-					}
-				}
-			}
 			if xc := x1ArtCaches[a]; len(xc) > 0 {
 				for mid := range msgIDs {
-					delete(xc, mid)
+					delete(xc, x1ArtKey{mid, false})
+					delete(xc, x1ArtKey{mid, true})
 				}
 			}
 			if cw := msgCullW[a]; len(cw) > 0 {
@@ -426,7 +417,6 @@ func (a *App) pruneThreadCaches(id string, ts *threadState) {
 			for k := range a.msgUI.rows {
 				if _, gone := toolIDs[k]; gone {
 					delete(a.msgUI.rows, k)
-					delete(a.msgUI.collapse, k+"/detail")
 				}
 			}
 		}

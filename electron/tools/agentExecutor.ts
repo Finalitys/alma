@@ -48,7 +48,9 @@ import { databaseService, type MCPServer, type Provider } from '../database-sqli
 import { agentTracingService } from '../services/agentTracingService';
 import { acpSessionManager, type ACPSessionConfig } from '../acp-session-manager';
 import { resolveAcpSpawn } from '../acp-utils';
-import { acpAgentKeyEnv, acpAuthMethodFor } from '../acp-launch';
+import { acpAgentKeyEnv, acpAgentModelId, acpAuthMethodFor } from '../acp-launch';
+import { codexEphemeral } from '../codex-ephemeral';
+import { syncAcpSubagentSession, type AcpLanguageModelLike } from '../acp-session-model';
 import { resolveSpawnableCommand } from '../windows-spawn-utils';
 import { buildClaudeCodeAgentEnv } from './agentSpawnEnv';
 import { getShellInfo, isPwsh } from '../shellDetector';
@@ -84,6 +86,7 @@ import { explicitACPModel } from './explicit-acp-model';
 import { pluginHooks } from '../plugins/hooks';
 import { getAIModelByProviderId, getStatelessResponsesProviderOptions } from '../ai-model';
 import { currentLlmSession, subagentSessionId, withSessionHeader } from '../llm-session';
+import { acpSpentUsage } from '../acp-usage';
 import { recordAuxUsage } from '../usage-tracking';
 import { getReasoningProviderOptions, mergeProviderOptions } from '../reasoning-provider-options';
 import type { JSONObject } from '@ai-sdk/provider';
@@ -261,13 +264,6 @@ function getLocalApiServerPort(): number | null {
     }
 }
 
-function normalizeACPModelId(modelId: string): string {
-    if (modelId.includes('(') || /^[A-Z]/.test(modelId)) {
-        return modelId.split(/[\s(]/)[0].toLowerCase();
-    }
-    return modelId;
-}
-
 function requireLocalApiServerPort(providerName: string): number {
     const port = getLocalApiServerPort();
     if (!port) {
@@ -381,6 +377,7 @@ async function buildACPConfigForProvider(provider: Provider, modelId: string, re
         apiProviderEnv,
         linkedProviderId,
         targetModelId,
+        ephemeral: codexEphemeral(provider, requestThreadId),
     };
 }
 
@@ -1500,8 +1497,19 @@ async function executeWithACPProvider(
             console.warn(`[Agent] Failed to initialize ACP session for ${provider.name}:`, error);
         }
 
-        const normalizedModelId = normalizeACPModelId(modelId);
-        const acpModel = normalizedModelId === 'default' ? acpProvider.languageModel() : acpProvider.languageModel(normalizedModelId);
+        // The id is not handed to languageModel(id): see acp-session-model.ts.
+        const acpModel = acpProvider.languageModel();
+        const session = await syncAcpSubagentSession(acpModel as unknown as AcpLanguageModelLike, {
+            modelId: acpAgentModelId(provider.acpCommand, modelId),
+            // A profile's effort goes with the profile's own model; a call's own always counts.
+            effort: task.model?.trim() || task.reasoningEffortFromCaller ? task.reasoningEffort : undefined,
+        });
+        for (const note of session.notes) {
+            console.warn(`[Agent] ${provider.name} (${task.id}): ${note}`);
+            appendTaskMessage(task.id, 'system', `⚠️ ${note}`);
+        }
+        if (session.effort) appendTaskMessage(task.id, 'system', `Reasoning effort: ${session.effort}`);
+        labelSubagentContext(context, `${provider.id}:${modelId}`, session.effort);
         const result = streamText({
             model: acpModel,
             messages: [
@@ -2386,22 +2394,25 @@ async function executeAgentRun(
         // Claude chat) were invisible on the usage page before this.
         try {
             const total = await finalResult.totalUsage;
+            // An ACP agent's counts measure its last request; its record takes the whole run.
+            const spent = acpSpentUsage(await finalResult.steps);
             recordAuxUsage(
                 {
                     purpose: 'subagent',
                     modelString: executionModelString ?? 'unknown',
                     threadId: task.parentThreadId ?? threadId ?? null,
                 },
-                total && (total.inputTokens || total.outputTokens)
-                    ? {
-                          inputTokens: total.inputTokens ?? 0,
-                          outputTokens: total.outputTokens ?? 0,
-                          cachedInputTokens: total.inputTokenDetails?.cacheReadTokens ?? 0,
-                          cacheWriteInputTokens: total.inputTokenDetails?.cacheWriteTokens ?? 0,
-                          reasoningTokens: total.outputTokenDetails?.reasoningTokens ?? 0,
-                          totalTokens: (total.inputTokens ?? 0) + (total.outputTokens ?? 0),
-                      }
-                    : null
+                spent ??
+                    (total && (total.inputTokens || total.outputTokens)
+                        ? {
+                              inputTokens: total.inputTokens ?? 0,
+                              outputTokens: total.outputTokens ?? 0,
+                              cachedInputTokens: total.inputTokenDetails?.cacheReadTokens ?? 0,
+                              cacheWriteInputTokens: total.inputTokenDetails?.cacheWriteTokens ?? 0,
+                              reasoningTokens: total.outputTokenDetails?.reasoningTokens ?? 0,
+                              totalTokens: (total.inputTokens ?? 0) + (total.outputTokens ?? 0),
+                          }
+                        : null)
             );
         } catch (err) {
             console.warn('[Subagent] Failed to record run usage:', err);
@@ -2663,10 +2674,11 @@ export async function executeAgentInBackgroundWithCurrentModel(task: TaskRecord,
 }
 
 /**
- * Fast as a header for a plugin model that offers the priority tier: the
- * agent profile's own pin, then the Settings → Agents pin, otherwise the
- * parent chat's choice. Read at run time so a resumed task follows the
- * current setting.
+ * Fast as a header for a model that offers the priority tier: the agent
+ * profile's own pin, then the Settings → Agents pin, otherwise the parent
+ * chat's choice. Read at run time so a resumed task follows the current
+ * setting. The tiers come from where the main chat reads them: a plugin's
+ * model list, or the provider's own model row (a gateway, a custom provider).
  */
 export async function resolveSubagentServiceTierHeader(
     modelString: string | null,
@@ -2674,12 +2686,17 @@ export async function resolveSubagentServiceTierHeader(
     agentProfileId: string | undefined
 ): Promise<Record<string, string>> {
     const parsed = modelString ? parseModelString(modelString) : null;
-    if (!parsed || !providerRegistry.isPluginProvider(parsed.providerId)) return {};
+    if (!parsed) return {};
     const settings = getManagedAgentsSettings();
     const profilePin = agentProfileId ? settings.profiles.find(profile => profile.id === agentProfileId)?.fastMode : undefined;
     const pinned = profilePin ?? settings.subagentFastMode;
     const fastMode = pinned === 'on' ? true : pinned === 'off' ? false : parentThreadId ? databaseService.getThreadById(parentThreadId)?.fastMode : null;
+    if (typeof fastMode !== 'boolean') return {};
     try {
+        if (!providerRegistry.isPluginProvider(parsed.providerId)) {
+            const stored = databaseService.getProviderByIdFromDatabaseOnly(parsed.providerId)?.availableModels?.find(m => m.id === parsed.modelId);
+            return serviceTierHeader(stored?.capabilityOverrides?.serviceTiers ?? stored?.capabilities?.serviceTiers, fastMode);
+        }
         const models = await providerRegistry.getModels(parsed.providerId);
         const tiers = models.find(m => m.id === parsed.modelId)?.capabilities?.serviceTiers;
         return serviceTierHeader(tiers, fastMode);

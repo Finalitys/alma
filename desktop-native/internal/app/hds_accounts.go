@@ -326,7 +326,7 @@ func (a *App) hdsAccountDialog(c *ui.Context, p *theme.Palette) {
 	label := func(t string) { g4Text(c, t, textXs, 13, 500, p.Foreground) }
 	msgDialog(c, p, "hds-account", &s.pres, s.open, cancel, 400, func() {
 		g4DlgHeader(c, p, title, "")
-		ui.Column(c).Gap(11.375).Padding(6.5, 19.5).Children(func() {
+		ui.Column(c).Gap(11.375).Padding(sgStep6, sgStep16).Children(func() {
 			if s.edit == "" {
 				ui.Row(c.Key("agents")).Gap(4.875).Children(func() {
 					for _, k := range hdsAccountKinds {
@@ -405,20 +405,15 @@ func (a *App) hdsAccountFolder(c *ui.Context, p *theme.Palette, label func(strin
 		if b.Hovered() || s.advanced {
 			fg = p.Foreground
 		}
-		deg := float32(-90)
-		if s.advanced {
-			deg = 0
-		}
-		deg = b.AnimateWith(advChevKey{}, deg, hoverDuration, a2PulseEase)
 		b.Children(func() {
-			ui.Icon(c, siChevronDown).Size(11.375, 11.375).TextColor(fg).Rotate(deg)
+			foldTurn(c, ui.Icon(c, siChevronDown).Size(11.375, 11.375).TextColor(fg), s.advanced, -90, 0)
 			ui.Text(c, T("settings.advanced.title", "Advanced")).FontSize(textXs).LineHeight(lhXs).TextColor(fg)
 		})
 		if b.Clicked() {
 			s.advanced = !s.advanced
 		}
-		if s.advanced {
-			ui.Column(c.Key("folder")).Gap(4.875).Children(func() {
+		foldBody(c, "folder", s.advanced, foldOpts{over: 6.5}, func(in ui.Element, _ bool) {
+			in.Gap(4.875).Children(func() {
 				label(T("settings.general.accountDir", "Folder"))
 				ph := "~/." + s.agent + "-work"
 				in := g3Input(c.Key("in"), p, &s.dir, ph)
@@ -430,7 +425,7 @@ func (a *App) hdsAccountFolder(c *ui.Context, p *theme.Palette, label func(strin
 					save()
 				}
 			})
-		}
+		})
 	})
 }
 
